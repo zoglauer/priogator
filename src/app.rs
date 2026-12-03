@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::active::{ActiveHours, clock};
 use crate::backup::{BackupFile, Backups};
-use crate::board::{Board, TASK_COLORS, TaskDetails};
+use crate::board::{Board, Changes, TASK_COLORS, TaskDetails};
 use crate::model::{Subtask, TaskItem};
 use crate::repeat::{Repeat, Unit, WEEKDAY_BUTTONS};
 use crate::storage::{
@@ -140,12 +140,16 @@ struct AreaEditor {
 }
 
 struct BackupsDialog {
-    /// Newest first, with the number of open tasks in each.
-    entries: Vec<(BackupFile, Option<usize>)>,
+    /// Newest first, with the number of open tasks in each: `None` until
+    /// counted, `Some(None)` if unreadable.
+    entries: Vec<(BackupFile, Option<OpenCount>)>,
     /// Action waiting for confirmation: what, which file, and how to call it.
     confirm: Option<(BackupAction, std::path::PathBuf, String)>,
     message: Option<String>,
 }
+
+/// Open tasks in a backup; `None`: it can't be read.
+type OpenCount = Option<usize>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum BackupAction {
@@ -160,7 +164,11 @@ pub struct PriogatorApp {
     dirty: bool,
     /// Settings changed in the dialog and not yet saved.
     config_dirty: bool,
+    /// Problems shown in the toolbar until dismissed.
     errors: Vec<String>,
+    /// The ones about unreadable device files from the last scan: the next
+    /// scan replaces them.
+    scan_errors: Vec<String>,
     last_scan: Instant,
     selected: Option<Uuid>,
     /// Group filter per column.
@@ -171,9 +179,10 @@ pub struct PriogatorApp {
     /// again when the window loses focus.
     unfolded: HashSet<Uuid>,
     window_focused: bool,
-    /// Board states before each change, newest last.
-    undo: Vec<Board>,
-    redo: Vec<Board>,
+    /// The records each change touched, as they were before it, newest
+    /// last; whole boards would take a lot of memory as done tasks pile up.
+    undo: Vec<Changes>,
+    redo: Vec<Changes>,
     /// Undo/redo requested by a button, done at the start of the next frame.
     history_request: Option<History>,
     task_editor: Option<TaskEditor>,
@@ -188,6 +197,9 @@ pub struct PriogatorApp {
     /// Day of the last daily backup check.
     last_backup: Option<Date>,
     backups_dialog: Option<BackupsDialog>,
+    /// Open tasks per backup, as counted for the dialog. Backups never
+    /// change, and reading them all at once would hold up the window.
+    backup_counts: HashMap<std::path::PathBuf, OpenCount>,
     about_open: bool,
     about_page: AboutPage,
     settings_open: bool,
@@ -434,6 +446,7 @@ impl PriogatorApp {
             folder,
             dirty: false,
             config_dirty: false,
+            scan_errors: errors.clone(),
             errors,
             last_scan: Instant::now(),
             selected: None,
@@ -450,6 +463,7 @@ impl PriogatorApp {
             backups,
             last_backup: None,
             backups_dialog: None,
+            backup_counts: HashMap::new(),
             about_open: false,
             about_page: AboutPage::Main,
             settings_open: false,
@@ -481,12 +495,7 @@ impl PriogatorApp {
         match self.backups.daily(&self.board, today) {
             Ok(_) => self.last_backup = Some(today),
             // Tried again at the next scan (e.g. once a backup drive is back).
-            Err(e) => {
-                let error = format!("Backup failed: {e}");
-                if !self.errors.contains(&error) {
-                    self.errors.push(error);
-                }
-            }
+            Err(e) => self.add_error(format!("Backup failed: {e}")),
         }
     }
 
@@ -508,7 +517,7 @@ impl PriogatorApp {
                 Err(_) if self.folder.not_saving().is_some() => {}
                 Err(e) => {
                     self.errors.retain(|e| !e.starts_with(SAVING_FAILED));
-                    self.errors.push(format!("{SAVING_FAILED}{e}"));
+                    self.add_error(format!("{SAVING_FAILED}{e}"));
                 }
             }
         }
@@ -523,11 +532,35 @@ impl PriogatorApp {
                 self.filters
                     .retain(|area, g| board.group(*g).is_some_and(|g| g.area == *area));
             }
-            if !errors.is_empty() {
-                self.errors = errors;
+            if let Some(errors) = errors {
+                // All files were read: these replace the last scan's problems
+                // (a file fixed since says nothing any more), not the others.
+                let old = std::mem::replace(&mut self.scan_errors, errors.clone());
+                self.errors.retain(|e| !old.contains(e));
+                for error in errors {
+                    self.add_error(error);
+                }
             }
             // After the scan, so it has what came in.
             self.daily_backup();
+        }
+        // Changes made here while merging (a task following its moved group…)
+        // go into our file, so the other computers needn't make them too.
+        if self.folder.take_fixes() {
+            self.dirty = true;
+        }
+        for mut notice in self.folder.take_notices() {
+            if let Some(file) = &self.config.file {
+                notice.push_str(&format!(" This computer's is {}.", file.display()));
+            }
+            self.add_error(notice);
+        }
+    }
+
+    /// Show a problem, once.
+    fn add_error(&mut self, error: String) {
+        if !self.errors.contains(&error) {
+            self.errors.push(error);
         }
     }
 
@@ -547,9 +580,12 @@ impl PriogatorApp {
             Some(History::Redo) => (&mut self.redo, &mut self.undo),
             None => return,
         };
-        if let Some(snapshot) = from.pop() {
-            to.push(self.board.clone());
+        if let Some(changes) = from.pop() {
+            let snapshot = self.board.before(&changes);
+            let current = self.board.clone();
             self.board.restore(&snapshot);
+            // The way back again: the records as they were before this.
+            to.push(self.board.changes_since(&current));
             self.dirty = true;
         }
     }
@@ -1073,7 +1109,7 @@ impl PriogatorApp {
 
     fn save_config(&mut self) {
         if let Err(e) = self.config.save() {
-            self.errors = vec![format!("Saving settings failed: {e}")];
+            self.add_error(format!("Saving settings failed: {e}"));
         }
     }
 
@@ -2417,19 +2453,15 @@ impl PriogatorApp {
 
     // ----- Backups and About ---------------------------------------------
 
+    /// The dialog at once; the open tasks are counted one backup per frame
+    /// (see `count_next_backup`).
     fn load_backups_dialog(&self) -> BackupsDialog {
-        let device = &self.board.device;
         let entries = self
             .backups
             .list()
             .into_iter()
             .map(|file| {
-                let open = read_board_file(&file.path, device).ok().map(|b| {
-                    b.tasks
-                        .values()
-                        .filter(|t| !t.done && !t.meta.deleted)
-                        .count()
-                });
+                let open = self.backup_counts.get(&file.path).copied();
                 (file, open)
             })
             .collect();
@@ -2458,7 +2490,29 @@ impl PriogatorApp {
         Ok(())
     }
 
+    /// Count the open tasks of the next backup in the dialog not counted yet.
+    fn count_next_backup(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.backups_dialog else {
+            return;
+        };
+        let Some((file, open)) = dialog.entries.iter_mut().find(|(_, open)| open.is_none()) else {
+            return;
+        };
+        let count = read_board_file(&file.path, &self.board.device)
+            .ok()
+            .map(|b| {
+                b.tasks
+                    .values()
+                    .filter(|t| !t.done && !t.meta.deleted)
+                    .count()
+            });
+        *open = Some(count);
+        self.backup_counts.insert(file.path.clone(), count);
+        ctx.request_repaint();
+    }
+
     fn backups_dialog(&mut self, ctx: &egui::Context) {
+        self.count_next_backup(ctx);
         let Some(dialog) = &mut self.backups_dialog else {
             return;
         };
@@ -2497,13 +2551,14 @@ impl PriogatorApp {
                                 ui.label(&label);
                                 ui.label(
                                     RichText::new(match open {
-                                        Some(n) => plural(*n, "open task"),
-                                        None => "unreadable".to_owned(),
+                                        Some(Some(n)) => plural(*n, "open task"),
+                                        Some(None) => "unreadable".to_owned(),
+                                        None => "…".to_owned(),
                                     })
                                     .weak(),
                                 );
                                 if ui
-                                    .add_enabled(open.is_some(), egui::Button::new("Restore…"))
+                                    .add_enabled(*open != Some(None), egui::Button::new("Restore…"))
                                     .clicked()
                                 {
                                     dialog.confirm = Some((
@@ -2606,6 +2661,7 @@ impl PriogatorApp {
                 ..self.load_backups_dialog()
             });
         } else if let Some(path) = delete {
+            self.backup_counts.remove(&path);
             let message = match self.backups.delete(&path) {
                 Ok(()) => "Backup deleted.".to_owned(),
                 Err(e) => format!("Deleting failed: {e}"),
@@ -3991,7 +4047,7 @@ impl eframe::App for PriogatorApp {
         open_links(&ctx);
 
         if self.board != before {
-            self.undo.push(before);
+            self.undo.push(self.board.changes_since(&before));
             if self.undo.len() > UNDO_LIMIT {
                 self.undo.remove(0);
             }

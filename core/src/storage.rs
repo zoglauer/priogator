@@ -298,8 +298,13 @@ fn default_device_name() -> String {
 pub struct SyncFolder {
     dir: PathBuf,
     device: String,
-    /// Modification times of the device files at the last scan.
-    seen: Vec<(PathBuf, SystemTime)>,
+    /// The device files at the last scan, and our own after each write.
+    seen: Vec<(PathBuf, Stamp)>,
+    /// Merging changed records here (`Merged::fixed`), which our file
+    /// doesn't have yet: the app should save.
+    fixed: bool,
+    /// For the user, but saving goes on (another computer writes our file).
+    notices: Vec<String>,
     damaged: Option<String>,
     unlisted: Option<String>,
     /// A device file from a newer Priogator: this one must be updated first.
@@ -309,6 +314,16 @@ pub struct SyncFolder {
     lock: Option<fs::File>,
     /// Another copy of the app holds the lock.
     open_elsewhere: bool,
+}
+
+/// When a file was last modified, and its size. The size as well, because a
+/// FAT32 USB stick keeps times in 2-second steps: a second save within them
+/// would otherwise go unnoticed.
+type Stamp = (SystemTime, u64);
+
+fn stamp(path: &Path) -> io::Result<Stamp> {
+    let metadata = fs::metadata(path)?;
+    Ok((metadata.modified()?, metadata.len()))
 }
 
 /// Why saving waits, for the toolbar's warning.
@@ -335,6 +350,8 @@ impl SyncFolder {
             dir: dir.to_path_buf(),
             device: device.to_owned(),
             seen: Vec::new(),
+            fixed: false,
+            notices: Vec::new(),
             damaged: None,
             unlisted: None,
             newer: None,
@@ -375,10 +392,48 @@ impl SyncFolder {
         self.damaged = None;
         // The file as it is now may be replaced; only a later change is checked.
         let own = self.own_file();
-        if let Ok(modified) = fs::metadata(&own).and_then(|m| m.modified()) {
-            self.seen.retain(|(path, _)| *path != own);
-            self.seen.push((own, modified));
-            self.seen.sort();
+        if let Ok(now) = stamp(&own) {
+            self.note_seen(own, now);
+        }
+    }
+
+    /// Whether merging made changes here that our file doesn't have yet
+    /// (asks once: the app saves them).
+    pub fn take_fixes(&mut self) -> bool {
+        std::mem::take(&mut self.fixed)
+    }
+
+    /// Things to tell the user that don't stop saving.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    fn note_seen(&mut self, path: PathBuf, stamp: Stamp) {
+        self.seen.retain(|(p, _)| *p != path);
+        self.seen.push((path, stamp));
+        self.seen.sort();
+    }
+
+    fn seen_stamp(&self, path: &Path) -> Option<Stamp> {
+        self.seen.iter().find(|(p, _)| p == path).map(|(_, s)| *s)
+    }
+
+    /// Our own file changed although we hold its lock, and it brought
+    /// something new: another computer writes it, under the same device
+    /// name (e.g. its settings were copied from this one). (An old copy of
+    /// our own file, put back from a USB stick or a backup, brings nothing
+    /// new and isn't meant.)
+    fn note_shared_name(&mut self) {
+        let notice = format!(
+            "Another computer also uses the device name \"{}\" and writes this \
+             computer's file {}. Syncing still works, but each computer needs a \
+             name of its own: quit Priogator on one of them, change \"device\" in \
+             its settings file config.json, and start it again.",
+            self.device,
+            self.own_file().display()
+        );
+        if !self.notices.contains(&notice) {
+            self.notices.push(notice);
         }
     }
 
@@ -402,6 +457,11 @@ impl SyncFolder {
         };
         self.open_elsewhere = match file.try_lock() {
             Ok(()) => {
+                if self.open_elsewhere {
+                    // The other copy has quit: read everything it saved,
+                    // before we save. (Its writes to our file are expected.)
+                    self.seen.clear();
+                }
                 self.lock = Some(file);
                 false
             }
@@ -455,7 +515,7 @@ impl SyncFolder {
     /// All device files currently in the folder, with modification times.
     /// A folder that doesn't exist yet is empty; one that can't be listed
     /// is an error, not empty.
-    fn scan(&self) -> io::Result<Vec<(PathBuf, SystemTime)>> {
+    fn scan(&self) -> io::Result<Vec<(PathBuf, Stamp)>> {
         let entries = match fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -467,7 +527,8 @@ impl SyncFolder {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with(FILE_PREFIX) && name.ends_with(FILE_SUFFIX) {
-                files.push((entry.path(), entry.metadata()?.modified()?));
+                let metadata = entry.metadata()?;
+                files.push((entry.path(), (metadata.modified()?, metadata.len())));
             }
         }
         files.sort();
@@ -486,19 +547,21 @@ impl SyncFolder {
         (board, errors)
     }
 
-    /// Merge all device files that changed since the last scan (and try
-    /// again what made saving wait). Returns (anything changed, errors).
-    pub fn reload_if_changed(&mut self, board: &mut Board) -> (bool, Vec<String>) {
-        if self.open_elsewhere && self.take_lock() {
-            // The other copy has quit: read everything it saved, before we save.
-            self.seen.clear();
+    /// Merge all device files if any changed since the last scan (and try
+    /// again what made saving wait). Returns whether anything changed, and
+    /// if the files were read, the ones that couldn't be: all of them, so
+    /// these replace the errors of the last time.
+    pub fn reload_if_changed(&mut self, board: &mut Board) -> (bool, Option<Vec<String>>) {
+        if self.open_elsewhere {
+            // (Once the other copy has quit, everything is read again.)
+            self.take_lock();
         }
         if self.unlisted.is_none() && self.scan().is_ok_and(|files| files == self.seen) {
-            return (false, Vec::new());
+            return (false, None);
         }
         let before = board.clone();
         let errors = self.merge_all(board);
-        (*board != before, errors)
+        (*board != before, Some(errors))
     }
 
     fn merge_all(&mut self, board: &mut Board) -> Vec<String> {
@@ -516,11 +579,26 @@ impl SyncFolder {
         self.unlisted = None;
         self.newer = None;
         let own = self.own_file();
+        // Changed since we last read or wrote it, while it's ours to write.
+        let own_before = self.seen_stamp(&own);
+        let written_elsewhere = |stamp: &Stamp| {
+            self.lock.is_some() && own_before.is_some_and(|before| before != *stamp)
+        };
+        let written_elsewhere = files
+            .iter()
+            .any(|(path, stamp)| *path == own && written_elsewhere(stamp));
+        // Our own file last: whether it brings anything new is only clear
+        // once everybody else's is in.
+        let (mine, others): (Vec<_>, Vec<_>) = files.iter().partition(|(path, _)| *path == own);
         let mut errors = Vec::new();
-        for (path, _) in &files {
+        for (path, _) in others.into_iter().chain(mine) {
             match read_device_file(path) {
                 Ok(file) => {
-                    board.merge(file.areas, file.groups, file.tasks);
+                    let merged = board.merge(file.areas, file.groups, file.tasks);
+                    self.fixed |= merged.fixed;
+                    if *path == own && written_elsewhere && merged.changed {
+                        self.note_shared_name();
+                    }
                 }
                 // Not problems the user dismisses: they stop saving.
                 Err(FileProblem::Newer(format)) => self.note_newer(path, format),
@@ -545,16 +623,21 @@ impl SyncFolder {
             return Err(io::Error::other("saving waits, see the warning"));
         }
         let own = self.own_file();
-        let seen = self.seen.iter().find(|(p, _)| *p == own).map(|(_, t)| *t);
+        let seen = self.seen_stamp(&own);
         let mut merged = false;
-        if let Ok(modified) = fs::metadata(&own).and_then(|m| m.modified())
-            && Some(modified) != seen
+        if let Ok(now) = stamp(&own)
+            && Some(now) != seen
         {
             match read_device_file(&own) {
                 Ok(file) => {
                     let before = board.clone();
-                    board.merge(file.areas, file.groups, file.tasks);
+                    let result = board.merge(file.areas, file.groups, file.tasks);
                     merged = *board != before;
+                    // (No `seen` yet: nothing to compare with, e.g. when the
+                    // other copy of the app has just quit.)
+                    if seen.is_some() && result.changed {
+                        self.note_shared_name();
+                    }
                 }
                 Err(FileProblem::Newer(format)) => {
                     self.note_newer(&own, format);
@@ -567,11 +650,11 @@ impl SyncFolder {
             }
         }
         write_board_file(&own, board)?;
+        // Everything merged is in it now, fixes included.
+        self.fixed = false;
         // Our own write is not a change from another device.
-        let modified = fs::metadata(&own)?.modified()?;
-        self.seen.retain(|(path, _)| *path != own);
-        self.seen.push((own, modified));
-        self.seen.sort();
+        let written = stamp(&own)?;
+        self.note_seen(own, written);
         Ok(merged)
     }
 }
@@ -727,7 +810,7 @@ mod tests {
         linux_folder.save(&mut linux).unwrap();
 
         let (changed, errors) = mac_folder.reload_if_changed(&mut mac);
-        assert!(changed && errors.is_empty());
+        assert!(changed && errors == Some(Vec::new()));
         assert_eq!(mac.priority_list(area).len(), 2);
 
         // Nothing new: no change reported.
@@ -817,6 +900,26 @@ mod tests {
         folder.save(&mut board).unwrap();
         folder.save(&mut board).unwrap();
         assert!(folder.not_saving().is_none());
+    }
+
+    /// Ranks made by dragging (midpoints of midpoints) must read back
+    /// exactly, or the re-serialized checksum wouldn't match and the file
+    /// would count as damaged. These ranks didn't without `float_roundtrip`.
+    #[test]
+    fn every_rank_reads_back_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device-mac.json");
+        let mut board = Board::new("mac");
+        board.add_default_areas();
+        let area = board.areas_sorted()[0].meta.id;
+        let ranks = [3.954_879_760_742_187_5, 11.290_774_160_688_077, 0.1 + 0.2];
+        for rank in ranks {
+            let id = board.add_task(area, "t", None, None);
+            board.tasks.get_mut(&id).unwrap().rank = rank;
+        }
+        write_board_file(&path, &board).unwrap();
+        let read = read_board_file(&path, "mac").unwrap();
+        assert_eq!(read.tasks, board.tasks);
     }
 
     #[test]
@@ -1237,6 +1340,135 @@ mod tests {
             !folder.save(&mut board).unwrap(),
             "nothing new the next time"
         );
+        let notices = folder.take_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("device name \"mac\""), "{}", notices[0]);
+    }
+
+    #[test]
+    fn another_computer_with_our_device_name_is_noticed_when_scanning() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("device-mac.json");
+        let mut folder = SyncFolder::new(dir.path(), "mac");
+        let (mut board, _) = folder.load();
+        save_with_task(&mut folder, &mut board, "ours");
+
+        // The other computer (settings copied from this one) adds a task,
+        // and Syncthing brings its file over ours.
+        let mut other = read_board_file(&own, "mac").unwrap();
+        let work = other.areas_sorted()[0].meta.id;
+        other.add_task(work, "from the twin", None, None);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        write_board_file(&own, &other).unwrap();
+
+        let (changed, errors) = folder.reload_if_changed(&mut board);
+        assert!(changed);
+        assert_eq!(errors, Some(Vec::new()), "not a damaged file");
+        assert!(board.tasks.values().any(|t| t.title == "from the twin"));
+        assert_eq!(folder.take_notices().len(), 1);
+        assert!(folder.take_notices().is_empty(), "taken once");
+        assert!(folder.not_saving().is_none(), "saving goes on");
+    }
+
+    #[test]
+    fn an_old_copy_of_our_own_file_put_back_is_no_other_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("device-mac.json");
+        let mut folder = SyncFolder::new(dir.path(), "mac");
+        let (mut board, _) = folder.load();
+        save_with_task(&mut folder, &mut board, "first");
+        let old = fs::read(&own).unwrap();
+        save_with_task(&mut folder, &mut board, "second");
+
+        // E.g. the sync folder copied back from a USB stick.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs::write(&own, old).unwrap();
+        folder.reload_if_changed(&mut board);
+        save_with_task(&mut folder, &mut board, "third");
+        assert!(folder.take_notices().is_empty());
+        assert_eq!(titles_in(&own), ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn what_another_copy_of_the_app_saved_is_no_other_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut setup = SyncFolder::new(dir.path(), "mac");
+        let (mut board, _) = setup.load();
+        save_with_task(&mut setup, &mut board, "before");
+        drop(setup);
+
+        let mut first = SyncFolder::new(dir.path(), "mac");
+        let (mut first_board, _) = first.load();
+        let mut second = SyncFolder::new(dir.path(), "mac");
+        let (mut second_board, _) = second.load();
+        save_with_task(&mut first, &mut first_board, "from the first");
+        drop(first);
+        second.reload_if_changed(&mut second_board);
+        save_with_task(&mut second, &mut second_board, "from the second");
+        assert!(second.take_notices().is_empty());
+    }
+
+    #[test]
+    fn a_change_of_size_within_the_same_second_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let other_file = dir.path().join("device-pc.json");
+        let mut pc = Board::new("pc");
+        pc.add_default_areas();
+        write_board_file(&other_file, &pc).unwrap();
+        let mut folder = SyncFolder::new(dir.path(), "mac");
+        let (mut board, _) = folder.load();
+
+        // Rewritten with the same modification time, as on a FAT32 stick
+        // with its 2-second steps.
+        let time = fs::metadata(&other_file).unwrap().modified().unwrap();
+        let work = pc.areas_sorted()[0].meta.id;
+        pc.add_task(work, "quick second save", None, None);
+        write_board_file(&other_file, &pc).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other_file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+
+        let (changed, _) = folder.reload_if_changed(&mut board);
+        assert!(changed);
+        assert!(board.tasks.values().any(|t| t.title == "quick second save"));
+    }
+
+    #[test]
+    fn fixes_made_while_merging_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut folder = SyncFolder::new(dir.path(), "mac");
+        let (mut board, _) = folder.load();
+        let work = board.areas_sorted()[0].meta.id;
+        let house = board.areas_sorted()[2].meta.id;
+        let clients = board.add_group(work, "Clients", crate::board::GROUP_COLORS[0]);
+        folder.save(&mut board).unwrap();
+
+        // Linux moves the group while the Mac adds a task to it.
+        let mut linux = board.clone();
+        linux.device = "linux".into();
+        linux.move_group(clients, house);
+        let task = board.add_task(work, "added on the Mac", Some(clients), None);
+        folder.save(&mut board).unwrap();
+        write_board_file(&dir.path().join("device-linux.json"), &linux).unwrap();
+
+        folder.reload_if_changed(&mut board);
+        assert_eq!(board.tasks[&task].area, house, "follows its group");
+        assert!(folder.take_fixes(), "a change of ours to save");
+        assert!(!folder.take_fixes(), "said once");
+
+        // Fixes found while saving go into that very file.
+        let mut linux2 = linux.clone();
+        linux2.move_group(clients, work);
+        let late = board.add_task(house, "late", Some(clients), None);
+        write_board_file(&dir.path().join("device-linux.json"), &linux2).unwrap();
+        folder.reload_if_changed(&mut board);
+        folder.save(&mut board).unwrap();
+        assert!(!folder.take_fixes(), "saved already");
+        let saved = read_board_file(&dir.path().join("device-mac.json"), "x").unwrap();
+        assert_eq!(saved.tasks[&late].area, work);
     }
 
     #[test]
@@ -1263,7 +1495,7 @@ mod tests {
         assert!(message.contains("can't be read"), "{message}");
         assert_eq!(kind, Waiting::Other);
         assert!(failed_save);
-        assert_eq!(reload, (false, Vec::new()));
+        assert_eq!(reload, (false, Some(Vec::new())));
         assert!(still, "and keeps waiting while it can't be listed");
         assert_eq!(titles_in(&own), ["saved before"], "not overwritten");
 
@@ -1295,7 +1527,7 @@ mod tests {
         board.add_task(area, "mine", None, None);
         folder.save(&mut board).unwrap();
         let (changed, errors) = folder.reload_if_changed(&mut board);
-        assert!(!changed && errors.is_empty());
+        assert!(!changed && errors.is_none(), "not even read again");
     }
 
     #[test]

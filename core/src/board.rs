@@ -48,6 +48,37 @@ pub struct Board {
     pub tasks: BTreeMap<Uuid, TaskItem>,
 }
 
+/// One step of undo history: the records a change touched, as they were
+/// before it (`None`: added by it). See `Board::changes_since`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Changes {
+    areas: Vec<(Uuid, Option<Area>)>,
+    groups: Vec<(Uuid, Option<TaskGroup>)>,
+    tasks: Vec<(Uuid, Option<TaskItem>)>,
+}
+
+impl Changes {
+    /// How many records it holds.
+    pub fn len(&self) -> usize {
+        self.areas.len() + self.groups.len() + self.tasks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// What `Board::merge` did.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Merged {
+    /// Records were taken from the other state.
+    pub changed: bool,
+    /// Records were changed here to fit them together (a task following its
+    /// moved group, a recurring task completed elsewhere): new changes of
+    /// this device, which its file doesn't have yet.
+    pub fixed: bool,
+}
+
 /// Statistics shown in the sidebar.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Stats {
@@ -146,19 +177,22 @@ impl Board {
 
     // ----- Merge ---------------------------------------------------------
 
-    /// Merge another device's state into this one. Returns true if anything changed.
+    /// Merge another device's state into this one.
     pub fn merge(
         &mut self,
         areas: Vec<Area>,
         groups: Vec<TaskGroup>,
         tasks: Vec<TaskItem>,
-    ) -> bool {
+    ) -> Merged {
         let a = merge_records(&mut self.areas, areas);
         let g = merge_records(&mut self.groups, groups);
         let t = merge_records(&mut self.tasks, tasks);
-        self.follow_moved_groups();
-        self.keep_completions();
-        a | g | t
+        let moved = self.follow_moved_groups();
+        let completed = self.keep_completions();
+        Merged {
+            changed: a | g | t,
+            fixed: moved | completed,
+        }
     }
 
     /// A recurring task done on one computer and edited (or skipped) on the
@@ -166,7 +200,7 @@ impl Board {
     /// again, while its next occurrence (made by completing it) is there too.
     /// Both would show. The completion stands; the edit is kept as well.
     /// (Reopening deletes an open next occurrence, so this can't be meant.)
-    fn keep_completions(&mut self) {
+    fn keep_completions(&mut self) -> bool {
         let redone: Vec<(Uuid, Timestamp)> = self
             .tasks
             .values()
@@ -176,12 +210,14 @@ impl Board {
                 (!next.done && !next.meta.deleted).then_some((t.meta.id, next.created_at))
             })
             .collect();
+        let any = !redone.is_empty();
         for (id, completed_at) in redone {
             self.update_task(id, |t| {
                 t.done = true;
                 t.completed_at = Some(completed_at);
             });
         }
+        any
     }
 
     /// A task's group must be in the task's area. After two computers
@@ -189,7 +225,7 @@ impl Board {
     /// to a group while the other moved the group elsewhere. Then the task
     /// follows its group, as if it had been there for the move; whichever
     /// order the changes arrive in, the result is the same.
-    fn follow_moved_groups(&mut self) {
+    fn follow_moved_groups(&mut self) -> bool {
         let moves: Vec<(Uuid, Uuid)> = self
             .tasks
             .values()
@@ -200,12 +236,35 @@ impl Board {
                 (to != t.area && self.areas.contains_key(&to)).then_some((t.meta.id, to))
             })
             .collect();
+        let any = !moves.is_empty();
         for (id, area) in moves {
             self.update_task(id, |t| {
                 t.area = area;
                 t.top_rank = None;
             });
         }
+        any
+    }
+
+    /// What changed since `before`, kept to go back to it (undo): only the
+    /// records that differ, so a long undo history doesn't hold the whole
+    /// board (done tasks are never purged) again and again.
+    pub fn changes_since(&self, before: &Board) -> Changes {
+        Changes {
+            areas: changed_records(&self.areas, &before.areas),
+            groups: changed_records(&self.groups, &before.groups),
+            tasks: changed_records(&self.tasks, &before.tasks),
+        }
+    }
+
+    /// The board as it was before `changes`, which must be the latest ones
+    /// (`changes_since` taken from this state).
+    pub fn before(&self, changes: &Changes) -> Board {
+        let mut board = self.clone();
+        put_back(&mut board.areas, &changes.areas);
+        put_back(&mut board.groups, &changes.groups);
+        put_back(&mut board.tasks, &changes.tasks);
+        board
     }
 
     /// Undo: bring every record back to its state in `snapshot`.
@@ -835,6 +894,8 @@ impl Board {
         if from == area || !self.areas.contains_key(&area) {
             return;
         }
+        // Into an area deleted elsewhere (shown for its open tasks): back for good.
+        self.revive_area(area);
         let in_list: Vec<Uuid> = self
             .priority_list(from)
             .iter()
@@ -934,6 +995,32 @@ fn restore_records<T: Versioned + Clone + PartialEq>(
     }
 }
 
+/// The records of `before` that `now` has differently, or not at all, and
+/// those `now` has that `before` hadn't (as `None`).
+fn changed_records<T: Clone + PartialEq>(
+    now: &BTreeMap<Uuid, T>,
+    before: &BTreeMap<Uuid, T>,
+) -> Vec<(Uuid, Option<T>)> {
+    let changed = before
+        .iter()
+        .filter(|(id, old)| now.get(id) != Some(old))
+        .map(|(id, old)| (*id, Some(old.clone())));
+    let added = now
+        .keys()
+        .filter(|id| !before.contains_key(id))
+        .map(|id| (*id, None));
+    changed.chain(added).collect()
+}
+
+fn put_back<T: Clone>(records: &mut BTreeMap<Uuid, T>, changes: &[(Uuid, Option<T>)]) {
+    for (id, old) in changes {
+        match old {
+            Some(old) => records.insert(*id, old.clone()),
+            None => records.remove(id),
+        };
+    }
+}
+
 /// The id of a recurring task's next occurrence, derived from its own, so two
 /// devices completing the same task create the same next one, not two.
 fn successor_id(id: Uuid) -> Uuid {
@@ -983,6 +1070,10 @@ mod tests {
 
     /// Simulate syncing: `to` reads everything `from` has written.
     fn sync(from: &Board, to: &mut Board) -> bool {
+        merge_from(from, to).changed
+    }
+
+    fn merge_from(from: &Board, to: &mut Board) -> Merged {
         to.merge(
             from.areas.values().cloned().collect(),
             from.groups.values().cloned().collect(),
@@ -1705,9 +1796,10 @@ mod tests {
 
         // Either way round, both end up the same: everything in House.
         let mut mac_first = mac.clone();
-        sync(&linux, &mut mac_first);
+        let merged = merge_from(&linux, &mut mac_first);
+        assert!(merged.fixed, "the Mac's task moved: a change to save");
         let mut linux_first = linux.clone();
-        sync(&mac, &mut linux_first);
+        assert!(merge_from(&mac, &mut linux_first).fixed);
         for board in [&mac_first, &linux_first] {
             assert_eq!(board.groups[&clients].area, house);
             for task in [old, new] {
@@ -1716,9 +1808,9 @@ mod tests {
             }
             assert!(titles(board, work).is_empty());
         }
-        // And stay so once each has the other's result.
-        sync(&linux_first, &mut mac_first);
-        sync(&mac_first, &mut linux_first);
+        // And stay so once each has the other's result (no more fixes).
+        assert!(!merge_from(&linux_first, &mut mac_first).fixed);
+        assert!(!merge_from(&mac_first, &mut linux_first).fixed);
         assert_eq!(mac_first.tasks[&new].area, house);
         assert_eq!(linux_first.tasks[&new].area, house);
         assert_eq!(mac_first.tasks[&new], linux_first.tasks[&new]);
@@ -1750,7 +1842,10 @@ mod tests {
         linux.update_task(trash, |t| t.notes = "blue bin".into());
 
         let mut mac_after = mac.clone();
-        sync(&linux, &mut mac_after);
+        assert!(
+            merge_from(&linux, &mut mac_after).fixed,
+            "done again: to save"
+        );
         let mut linux_after = linux.clone();
         sync(&mac, &mut linux_after);
         for board in [&mac_after, &linux_after] {
@@ -1796,6 +1891,65 @@ mod tests {
         mac2.add_task(work, "added here", None, None);
         mac2.set_done(t, true);
         assert!(!mac2.areas[&work].meta.deleted);
+    }
+
+    #[test]
+    fn changes_hold_only_the_records_touched_and_lead_back() {
+        let (mut b, work) = board_with_area("mac");
+        let house = b.areas_sorted()[2].meta.id;
+        let garden = b.add_group(house, "Garden", GROUP_COLORS[0]);
+        let ids: Vec<Uuid> = (0..500)
+            .map(|i| b.add_task(work, &format!("task {i}"), None, None))
+            .collect();
+        let before = b.clone();
+
+        b.update_task(ids[7], |t| t.title = "renamed".into());
+        assert_eq!(b.changes_since(&before).len(), 1, "not the whole board");
+
+        // Several kinds of change at once: edit, delete, add, move a group.
+        b.delete_task(ids[8]);
+        let new = b.add_task(house, "new", Some(garden), None);
+        b.move_group(garden, work);
+        let area = b.add_area("Hobby");
+        let changes = b.changes_since(&before);
+        // Two tasks changed, one added (and moved), the group, the area.
+        assert_eq!(changes.len(), 5, "{changes:?}");
+
+        let back = b.before(&changes);
+        assert_eq!(back.tasks, before.tasks);
+        assert_eq!(back.groups, before.groups);
+        assert_eq!(back.areas, before.areas);
+        assert!(!back.tasks.contains_key(&new) && !back.areas.contains_key(&area));
+
+        // Undo and redo, the way the app does them.
+        let current = b.clone();
+        b.restore(&back);
+        let redo = b.changes_since(&current);
+        assert!(b.tasks[&new].meta.deleted && !b.tasks[&ids[8]].meta.deleted);
+        assert_eq!(b.tasks[&ids[7]].title, "task 7");
+        let again = b.before(&redo);
+        b.restore(&again);
+        assert_eq!(b.tasks[&ids[7]].title, "renamed");
+        assert!(!b.tasks[&new].meta.deleted && b.tasks[&ids[8]].meta.deleted);
+        assert_eq!(b.groups[&garden].area, work);
+        assert!(b.changes_since(&b.clone()).is_empty());
+    }
+
+    #[test]
+    fn a_group_moved_into_an_area_deleted_elsewhere_keeps_it() {
+        let (mut mac, work) = board_with_area("mac");
+        let house = mac.areas_sorted()[2].meta.id;
+        let garden = mac.add_group(house, "Garden", GROUP_COLORS[0]);
+        let mut linux = mac.clone();
+        linux.device = "linux".into();
+        mac.delete_area(work);
+        let t = linux.add_task(work, "added on Linux", None, None);
+        sync(&linux, &mut mac);
+
+        mac.move_group(garden, work);
+        mac.set_done(t, true);
+        assert!(!mac.areas[&work].meta.deleted);
+        assert!(mac.areas_sorted().iter().any(|a| a.meta.id == work));
     }
 
     #[test]

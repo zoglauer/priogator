@@ -1102,6 +1102,51 @@ fn the_backups_dialog_lists_backups_with_their_time() {
 }
 
 #[test]
+fn the_backups_dialog_opens_at_once_and_counts_one_backup_per_frame() {
+    let (dir, mut h) = app();
+    // Twelve more backups, with 0 to 11 open tasks.
+    let mut board = crate::board::Board::new("old");
+    board.add_default_areas();
+    let work = board.areas_sorted()[0].meta.id;
+    for day in 1..=12 {
+        let name = format!("backup-2026-01-{day:02}-120000.json");
+        crate::storage::write_board_file(&dir.path().join("backups").join(name), &board).unwrap();
+        board.add_task(work, "t", None, None);
+    }
+    let dialog = h.state().load_backups_dialog();
+    assert!(
+        dialog.entries.iter().all(|(_, open)| open.is_none()),
+        "nothing read yet"
+    );
+    h.state_mut().backups_dialog = Some(dialog);
+    // (The dialog's first frames only measure it.)
+    h.run_steps(3);
+    let counted = |h: &Harness| {
+        let dialog = h.state().backups_dialog.as_ref().unwrap();
+        dialog
+            .entries
+            .iter()
+            .filter(|(_, open)| open.is_some())
+            .count()
+    };
+    assert!(counted(&h) < 13, "not all at once");
+    assert!(
+        h.get_all_by_label("…").next().is_some(),
+        "the others say they're coming"
+    );
+    h.run_steps(20);
+    assert_eq!(counted(&h), 13);
+    assert!(h.query_by_label("11 open tasks").is_some());
+    assert!(h.query_by_label("0 open tasks").is_some());
+
+    // Once counted, a backup isn't read again.
+    button(&h, "Close").click();
+    h.run_steps(4);
+    let dialog = h.state().load_backups_dialog();
+    assert!(dialog.entries.iter().all(|(_, open)| open.is_some()));
+}
+
+#[test]
 fn back_up_now_adds_a_backup() {
     let (_dir, mut h) = app();
     menu(&mut h, "Backups…");
@@ -1435,6 +1480,23 @@ fn changes_from_another_computer_clear_undo_and_redo() {
 }
 
 #[test]
+fn an_undo_step_keeps_only_what_changed() {
+    let (_dir, mut h) = app();
+    add_area(&mut h, "One");
+    assert_eq!(h.state().undo.len(), 1);
+    assert_eq!(h.state().undo[0].len(), 1, "the new area, not the board");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(4);
+    assert!(!area_names(&h).contains(&"One".to_owned()));
+    h.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
+    h.run_steps(4);
+    assert!(area_names(&h).contains(&"One".to_owned()));
+}
+
+#[test]
 fn local_changes_not_saved_yet_survive_a_merge() {
     let (dir, mut h) = app();
     let work = area_id(&h, "Work");
@@ -1476,6 +1538,72 @@ fn tasks_from_another_computer_appear() {
     );
     // Undo can't take back the other computer's changes.
     assert!(h.state().undo.is_empty());
+}
+
+#[test]
+fn a_task_following_its_moved_group_is_saved_here_too() {
+    let (dir, mut h) = app();
+    let work = area_id(&h, "Work");
+    let house = area_id(&h, "House");
+    let clients = h.state_mut().board.add_group(work, "Clients", [1, 2, 3]);
+    h.state_mut().dirty = true;
+    h.run_steps(2);
+    // The laptop moves the group, while a task is added to it here.
+    laptop_changes(&dir, &h, |b| b.move_group(clients, house));
+    let task = h
+        .state_mut()
+        .board
+        .add_task(work, "Added here", Some(clients), None);
+    h.state_mut().dirty = true;
+    h.run_steps(2);
+    assert!(!h.state().dirty);
+
+    scan_now(&mut h);
+    assert_eq!(h.state().board.tasks[&task].area, house);
+    let own = crate::storage::read_board_file(&own_file(&dir), "x").unwrap();
+    assert_eq!(own.tasks[&task].area, house, "saved, not only shown");
+}
+
+#[test]
+fn a_broken_file_once_fixed_says_nothing_but_other_problems_stay() {
+    let (dir, mut h) = app();
+    let broken = dir.path().join("sync").join("device-pc.json");
+    std::fs::write(&broken, "{ nope").unwrap();
+    h.state_mut().add_error("Backup failed: disk full".into());
+    scan_now(&mut h);
+    assert_eq!(h.state().errors.len(), 2, "{:?}", h.state().errors);
+
+    // Fixed on that computer (and nothing else changed).
+    let mut pc = crate::board::Board::new("pc");
+    pc.add_default_areas();
+    crate::storage::write_board_file(&broken, &pc).unwrap();
+    scan_now(&mut h);
+    assert_eq!(h.state().errors, ["Backup failed: disk full"]);
+    assert!(h.query_by_label("⚠ 1 problem").is_some());
+}
+
+#[test]
+fn another_computer_with_this_device_name_is_reported() {
+    let (dir, mut h) = app();
+    add_area(&mut h, "Mine");
+    assert!(!h.state().dirty);
+    // A computer set up with a copy of these settings writes "our" file.
+    let mut twin = crate::storage::read_board_file(&own_file(&dir), "preview").unwrap();
+    twin.add_area("From the twin");
+    std::thread::sleep(Duration::from_millis(10));
+    crate::storage::write_board_file(&own_file(&dir), &twin).unwrap();
+
+    scan_now(&mut h);
+    assert!(area_names(&h).contains(&"From the twin".to_owned()));
+    let errors = &h.state().errors;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("device name \"preview\""),
+        "{}",
+        errors[0]
+    );
+    assert!(h.query_by_label("⚠ 1 problem").is_some());
+    assert!(h.query_by_label("⚠ Not saved").is_none(), "saving goes on");
 }
 
 #[test]

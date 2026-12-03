@@ -28,7 +28,8 @@ On Linux, use **Ctrl** wherever this guide says **⌘**.
   - **Done:** tasks completed within the last 7 days (the number of days
     follows the *Done tasks stay visible* setting). Click it for the **Log**.
 - **⚠ 1 problem** (red) appears only when something went wrong, e.g. a sync
-  file couldn't be read. Hover for details; click to dismiss.
+  file couldn't be read. Hover for details; click to dismiss. A problem with
+  another computer's file goes away by itself once that file is fine again.
 - **Undo ↶ / redo ↷** and the **menu ☰** on the right. The menu has
   **New task…** (⌘N), **Settings…** (⌘,), **Log…**, **Backups…**, **Keyboard
   shortcuts** and **About Priogator**. About shows the version, the
@@ -379,7 +380,8 @@ restore them later.
 
 **Restoring.** Open **☰ → Backups…**, or **Manage backups…** in Settings.
 
-- Each backup is listed with its date, time and number of open tasks. Click
+- Each backup is listed with its date, time and number of open tasks (shown
+  as "…" for a moment while they're counted). Click
   **Restore…** next to the one you want and confirm.
 - **Delete…** next to it removes a backup after you confirm. That can't be
   undone.
@@ -531,6 +533,13 @@ Delete the area again once you've dealt with the task.
 **A red ⚠ appears in the toolbar.** Hover over it to see the message. A sync
 file couldn't be read, for example because the copy was incomplete. Your own
 data is unaffected. Copy the file again, or check Syncthing.
+
+**"Another computer also uses the device name …"** Two computers have the
+same `device` name, usually because one's settings were copied from the
+other (e.g. by Migration Assistant), so both write the same sync file.
+Syncing still works, but give one of them a new name: quit Priogator there,
+change `device` in its `config.json` (the message says where), and start it
+again.
 
 **The two computers show different things.** Make sure the sync folder is
 really shared, and that each computer's `config.json` has a different

@@ -104,7 +104,9 @@ A Cargo workspace with two crates, both at the same version (set once in
 - From format 2 every file has a `checksum` (FNV-1a 64 of its compact JSON
   without the checksum, recomputed by re-serializing what was read, so
   serialization must round-trip exactly; another reason to bump the format
-  on any change). A mismatch means damaged: not read; for the own file the
+  on any change; and why core's serde_json has `float_roundtrip`: without
+  it some ranks read back one bit off, and good files counted as damaged).
+  A mismatch means damaged: not read; for the own file the
   "⚠ Not saved" dialog offers a backup or continuing without it.
 - One instance per user: `storage::single_instance` locks
   `.priogator.lock` in the settings folder (main.rs); a second start says so
@@ -129,13 +131,25 @@ A Cargo workspace with two crates, both at the same version (set once in
   - a device file has a newer format: waits until this app is updated
     (clicking the warning checks for updates).
   Daily backups wait too (the board may be incomplete).
+- Changes are noticed by modification time **and size** (`Stamp`; FAT32
+  sticks keep times in 2-second steps).
 - Before writing, an own file that changed since our last read/write is
-  merged in (`save` takes `&mut Board`), never just overwritten.
+  merged in (`save` takes `&mut Board`), never just overwritten. If that
+  happens while we hold its lock and it brings something new, another
+  computer uses our device name (settings copied): a dismissable problem
+  (`SyncFolder::take_notices`), saving goes on. An old copy of our own
+  file put back (USB stick) brings nothing new and says nothing; nor do the
+  writes of another copy of the app once it has quit (`take_lock` clears
+  `seen`).
 - After a merge, a task whose group is now in another area follows the
   group (`Board::follow_moved_groups`), the same in either merge order.
   And an open recurring task whose open successor exists was completed
   elsewhere: it is marked done again (`keep_completions`), keeping edits,
-  unless it was reopened by hand (`TaskItem.reopened`).
+  unless it was reopened by hand (`TaskItem.reopened`). `Board::merge`
+  reports these as `Merged::fixed`; the app saves them
+  (`SyncFolder::take_fixes`).
+- Toolbar problems: a scan replaces only the last scan's (`scan_errors`),
+  so a fixed file stops complaining; others stay until dismissed.
 - Reopening a recurring task deletes its open successor only if that wasn't
   edited (stamped more than a second after its creation); else both stay
   open (the owner's choice).
@@ -149,7 +163,14 @@ A Cargo workspace with two crates, both at the same version (set once in
   spans and loops are limited, so damaged values can't panic or hang.
 - Settings: only a missing `config.json` means first start. Unreadable or
   invalid settings are reported (a dialog via rfd) and left alone.
-- Undo/redo and backup restore go through `Board::restore`.
+- Undo/redo and backup restore go through `Board::restore`. An undo step
+  is `Board::changes_since` (only the records that changed, as they were),
+  not a whole board: done tasks are never purged, and 100 full copies of a
+  few thousand tasks would take hundreds of MB. `Board::before` rebuilds
+  the earlier state when undoing. (Copying and comparing the board every
+  frame is cheap: about 0.3 ms at 5000 tasks.)
+- The Backups dialog opens at once and counts each backup's open tasks
+  one per frame ("…" until then), cached in `backup_counts`.
 - The Log (☰ → Log…, or a click on the toolbar's done count) lists every
   completed task by its `completed_at`, by local day (`Board::achieved`,
   `log_dialog`). Nothing extra is stored: it relies on done tasks never
@@ -207,7 +228,7 @@ A Cargo workspace with two crates, both at the same version (set once in
 
 ## Tests
 
-~360 tests, all run by `cargo test` (both crates) in a few seconds (plus
+~375 tests, all run by `cargo test` (both crates) in a few seconds (plus
 the two preview renderers, `--ignored`). Every feature gets a test; add one with each change.
 
 - Data: `mod tests` in each module of `core/` (board, storage, backup,
@@ -244,8 +265,8 @@ the two preview renderers, `--ignored`). Every feature gets a test; add one with
 The owner wants as few libraries in the app as possible. Count them with
 `cargo tree -p priogator -e normal --target aarch64-apple-darwin --prefix none --format '{p}' | sed 's/ (\*)//' | sort -u | wc -l`
 (and `--target x86_64-unknown-linux-gnu`); at 1.0.10 it was 165 / 169,
-our own two crates included. `core/` needs only jiff, serde(_json), uuid,
-directories and hostname; keep it that small.
+our own two crates included. `core/` needs only jiff, serde(_json) (with `float_roundtrip`, see
+checksums), uuid, directories and hostname; keep it that small.
 
 - eframe has `default-features = false`, with only `clipboard`,
   `default_fonts`, `system_fonts`, `wayland`, `x11`. Renderer per platform: `wgpu` (Metal)
