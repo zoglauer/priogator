@@ -1781,8 +1781,28 @@ impl PriogatorApp {
                             }
                         }
                         if let Some(first) = task.notes.lines().find(|l| !l.trim().is_empty()) {
-                            ui.add(
-                                egui::Label::new(RichText::new(first).small().weak()).truncate(),
+                            // Under the title, not under the checkbox.
+                            let indent =
+                                title_left.map_or(0.0, |left| (left - ui.cursor().left()).max(0.0));
+                            // Close to the title (unless subtasks come between),
+                            // and only as tall as its small text.
+                            if !expanded {
+                                ui.add_space(-ui.spacing().item_spacing.y);
+                            }
+                            let line = egui::vec2(
+                                ui.available_width(),
+                                ui.text_style_height(&egui::TextStyle::Small),
+                            );
+                            ui.allocate_ui_with_layout(
+                                line,
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(indent);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(first).small().weak())
+                                            .truncate(),
+                                    );
+                                },
                             );
                         }
                     });

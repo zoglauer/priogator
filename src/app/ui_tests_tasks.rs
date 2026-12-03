@@ -421,6 +421,18 @@ fn notes_are_saved_and_the_first_line_shows_on_the_card() {
         h.query_by_label("Ask Kim first").is_some(),
         "shown on the card"
     );
+    // Lined up with the title, not under the checkbox.
+    h.run_steps(2);
+    let note = h.get_by_label("Ask Kim first").rect();
+    let title = h.get_by_label("Read team feedback").rect();
+    let (left, title_left) = (note.left(), title.left());
+    assert!(
+        (left - title_left).abs() < 1.0,
+        "note at {left}, title at {title_left}"
+    );
+    // And close below it.
+    let gap = note.top() - title.bottom();
+    assert!((0.0..6.0).contains(&gap), "{gap} between title and note");
 }
 
 /// Open the combo box currently showing `current` and pick `option`.

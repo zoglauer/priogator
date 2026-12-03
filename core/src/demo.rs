@@ -38,6 +38,7 @@ pub fn fill(board: &mut Board, today: Date) {
     board.add_task(work, "Read team feedback", None, None);
     let bank = board.add_task(work, "Call back the bank", None, None);
     board.pin(bank, work);
+    board.update_task(bank, |t| t.notes = "About the new account card".into());
 
     board.add_task(ventures, "File VAT return", None, in_days(12));
     board.add_task(ventures, "Sketch landing page", None, None);
